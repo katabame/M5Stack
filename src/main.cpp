@@ -6,6 +6,8 @@
 #include <WiFiManager.h>
 #include <esp_wifi.h>
 
+#include "pressure_trend.h"
+
 constexpr uint32_t READ_INTERVAL_MS = 10000;
 constexpr uint32_t WIFI_RETRY_MS = 60000;
 constexpr uint32_t I2C_FREQ = 100000;
@@ -18,6 +20,7 @@ float humidity = 0;
 bool sensorOk = false;
 float pressure = 0;  // hPa
 bool pressureOk = false;
+PressureTrend pressureTrend;  // 直近 3 時間の気圧の変化（再起動で消える）
 
 // ---- センサー ----
 
@@ -166,6 +169,66 @@ void drawTemperature(int y) {
   d.setTextDatum(middle_center);
 }
 
+// 気圧の上下を矢印で描く。cx, cy は矢印の中心
+// color は RGB565（TFT_WHITE など）。uint32_t だと RGB888 と解釈されて色が変わる
+void drawTrendArrow(int cx, int cy, PressureTrend::Level level, uint16_t color) {
+  // 段階ごとの向き: 急上昇は真上、上昇は右上、横ばいは右、下降は右下、急下降は真下
+  const float rad = static_cast<int>(level) * 45.0f * PI / 180;
+  const float vx = cosf(rad), vy = -sinf(rad), px = -vy, py = vx;
+  constexpr float HALF = 12, HEAD = 10, HEAD_HALF_W = 7;
+  const float tipX = cx + vx * HALF, tipY = cy + vy * HALF;
+  const float baseX = tipX - vx * HEAD, baseY = tipY - vy * HEAD;
+  auto& d = M5.Display;
+  d.drawWideLine(cx - vx * HALF, cy - vy * HALF, baseX, baseY, 2, color);
+  d.fillTriangle(tipX, tipY, baseX + px * HEAD_HALF_W, baseY + py * HEAD_HALF_W,
+                 baseX - px * HEAD_HALF_W, baseY - py * HEAD_HALF_W, color);
+}
+
+// 段階ごとの矢印の色。上昇（天気が回復しやすい）は暖色、下降（崩れやすい）は寒色
+uint16_t trendColor(PressureTrend::Level level) {
+  switch (level) {
+    case PressureTrend::UP_FAST: return M5.Display.color565(0xFF, 0x8C, 0x1A);    // 橙
+    case PressureTrend::UP: return M5.Display.color565(0xFF, 0xD4, 0x3B);         // 黄
+    case PressureTrend::DOWN: return M5.Display.color565(0x3F, 0xA9, 0xF5);       // 水色
+    case PressureTrend::DOWN_FAST: return M5.Display.color565(0x5C, 0x7C, 0xFA);  // 青（黒地で見えるよう明るめ）
+    default: return TFT_WHITE;                                                     // 横ばい
+  }
+}
+
+// 気圧を「1019.0 hPa ↗ +1.2」と描く。変化量は直近 3 時間分（たまるまでは数値だけ）
+void drawPressure(int y) {
+  auto& d = M5.Display;
+  d.setFont(&fonts::FreeSansBold18pt7b);
+  d.fillRect(0, y - 21, d.width(), 42, TFT_BLACK);
+  d.setTextPadding(0);
+  if (!pressureOk) {
+    d.drawString("--", d.width() / 2, y);
+    return;
+  }
+  const String value = String(pressure, 1) + " hPa";
+  float change;
+  const bool hasTrend = pressureTrend.change3h(change);
+  const String delta = hasTrend ? (change >= 0 ? "+" : "") + String(change, 1) : "";
+  constexpr int GAP = 10, ARROW = 26, GAP2 = 4;
+  const int valueW = d.textWidth(value);
+  d.setFont(&fonts::FreeSansBold12pt7b);
+  const int deltaW = hasTrend ? d.textWidth(delta) : 0;
+  const int x = (d.width() - valueW - (hasTrend ? GAP + ARROW + GAP2 + deltaW : 0)) / 2;
+  d.setTextDatum(middle_left);
+  d.setFont(&fonts::FreeSansBold18pt7b);
+  d.drawString(value, x, y);
+  if (hasTrend) {
+    const int cx = x + valueW + GAP + ARROW / 2;
+    const auto level = PressureTrend::level(change);
+    drawTrendArrow(cx, y, level, trendColor(level));
+    d.setFont(&fonts::FreeSansBold12pt7b);
+    d.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    d.drawString(delta, cx + ARROW / 2 + GAP2, y);
+    d.setTextColor(TFT_WHITE, TFT_BLACK);
+  }
+  d.setTextDatum(middle_center);
+}
+
 // 不快指数の帯（y: 150〜204）。背景色で段階を示す
 void drawDiscomfort() {
   constexpr int TOP = 150, HEIGHT = 54, MID = TOP + HEIGHT / 2;
@@ -197,7 +260,7 @@ void drawDiscomfort() {
 void drawValues() {
   drawTemperature(25);
   drawLine(sensorOk ? String(humidity, 1) + " %" : "--", 72, &fonts::FreeSansBold18pt7b);
-  drawLine(pressureOk ? String(pressure, 1) + " hPa" : "--", 119, &fonts::FreeSansBold18pt7b);
+  drawPressure(119);
   drawDiscomfort();
   String status = WiFi.isConnected() ? "http://" + WiFi.localIP().toString() + "/" : "Wi-Fi disconnected";
   drawLine(sensorOk ? status : "Sensor not found", 224, &fonts::FreeSans12pt7b);
@@ -267,6 +330,8 @@ void handleRoot() {
   String json = "{\"temperature\":" + String(temperature, 1) + ",\"humidity\":" + String(humidity, 1) +
                 ",\"discomfort\":" + String(discomfortIndex(), 1);
   if (pressureOk) json += ",\"pressure\":" + String(pressure, 1);
+  float change;
+  if (pressureOk && pressureTrend.change3h(change)) json += ",\"pressure_change_3h\":" + String(change, 1);
   server.send(200, "application/json", json + "}");
 }
 
@@ -292,6 +357,7 @@ void loop() {
     else esp_wifi_connect();  // 認証失敗後は自動再接続されないため
     sensorOk = readSensor();
     pressureOk = readPressure();
+    if (pressureOk) pressureTrend.add(pressure, esp_timer_get_time() / 1000000);
     drawValues();
   }
   server.handleClient();
